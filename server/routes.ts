@@ -1206,8 +1206,80 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         }
       }
 
+      // Simulated BTC transactions borrow a real mempool txid, so its outputs
+      // are the real tx's addresses. The address entered on /simulate is merged
+      // into the outputs with the exact amount that was entered, and the input
+      // side is topped up so inputs = outputs + fee (the page shows "Amount
+      // transferred" as the input total, so without this the numbers disagree).
+      const simTx = await storage.getSimulatedTransaction(hash);
+      const simSats =
+        simTx && simTx.chain === "bitcoin" && simTx.txType !== "usdt_flash"
+          ? Math.round(simTx.amount * 1e8)
+          : 0;
+
+      if (!tx && simSats > 0) {
+        // No upstream copy (the borrowed txid was pruned, or no real match was
+        // found and the hash is synthetic). Build the whole tx from the stored
+        // row so the explorer still shows the entered address and amount.
+        const feeSats = Math.round(parseFloat(simTx!.fee) * 1e8);
+        const size = simTx!.sizeBytes ?? 250;
+        tx = {
+          txid: simTx!.txHash,
+          version: 2,
+          locktime: 0,
+          size,
+          weight: size * 4,
+          fee: feeSats,
+          status: { confirmed: false },
+          vin: [
+            {
+              txid: "",
+              vout: 0,
+              prevout: {
+                value: simSats + feeSats,
+                scriptpubkey_address: simTx!.senderAddress,
+              },
+              is_coinbase: false,
+            },
+          ],
+          vout: [
+            {
+              value: simSats,
+              scriptpubkey_address: simTx!.receiverAddress,
+              scriptpubkey_type: "p2pkh",
+            },
+          ],
+        };
+      }
+
       if (!tx) {
         return res.status(404).json({ error: "Transaction not found" });
+      }
+
+      if (simSats > 0) {
+        const vouts: any[] = Array.isArray(tx.vout) ? tx.vout : [];
+        const alreadyThere = vouts.some(
+          (o) => o.scriptpubkey_address === simTx!.receiverAddress,
+        );
+        if (!alreadyThere) {
+          // Real outputs keep their true on-chain values; the simulated amount
+          // is added to the largest input so the totals still balance.
+          tx.vout = vouts.concat({
+            value: simSats,
+            scriptpubkey_address: simTx!.receiverAddress,
+            scriptpubkey_type: "p2pkh",
+          });
+
+          const vins: any[] = Array.isArray(tx.vin) ? tx.vin : [];
+          let target: any = null;
+          for (const v of vins) {
+            if (!v || !v.prevout) continue;
+            if (!target || (v.prevout.value ?? 0) > (target.prevout.value ?? 0)) {
+              target = v;
+            }
+          }
+          if (target) target.prevout.value = (target.prevout.value ?? 0) + simSats;
+        }
       }
 
       let btcPrice = 0;
